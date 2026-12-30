@@ -1,0 +1,19 @@
+name: Flow start
+description: Checks out the issue's branch, issue-N, or starts it. Sets ISSUE and BRANCH for the steps after it.
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.event.repository.default_branch }}
+        fetch-depth: 0 # every branch, to carry on with an earlier build
+        persist-credentials: false # or git would push with GITHUB_TOKEN
+    - name: Start or carry on the branch
+      shell: bash
+      env:
+        ISSUE: ${{ github.event.inputs.issue || github.event.issue.number }}
+      run: |
+        [[ $ISSUE =~ ^[0-9]+$ ]] || { echo "::error::No issue number."; exit 1; }
+        printf 'ISSUE=%s\nBRANCH=issue-%s\n' "$ISSUE" "$ISSUE" >> "$GITHUB_ENV"
+        git switch "issue-$ISSUE" || git switch -c "issue-$ISSUE"

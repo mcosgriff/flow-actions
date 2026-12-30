@@ -1,0 +1,74 @@
+name: Flow review
+description: Claude (Opus) reviews the pull request. Fails on "Needs changes", and with flow-autofix has it fixed once.
+
+inputs:
+  claude-token:
+    description: The CLAUDE_CODE_OAUTH_TOKEN secret (claude setup-token)
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.event.pull_request.head.sha }}
+        fetch-depth: 0
+    - name: Note the time, to find this run's comment
+      shell: bash
+      run: echo "STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+
+    - uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
+      with:
+        claude_code_oauth_token: ${{ inputs.claude-token }}
+        allowed_bots: claude # the build opens the pull request as claude[bot]
+        claude_args: |
+          --model opus
+          --allowedTools "Read,Grep,Glob,mcp__github_inline_comment__create_inline_comment,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr comment:*),Bash(gh issue view:*)"
+        prompt: |
+          Review pull request #${{ github.event.pull_request.number }} of ${{ github.repository }}. Its code is
+          checked out here. You can only read and comment.
+
+          - Read the pull request, its earlier comments, and the issues it closes.
+          - Look for bugs, for anything the issues ask for that's missing or different, and for broken CLAUDE.md
+            rules. Check each finding against the code before you report it. Leave out style and anything the linters
+            or tests catch.
+          - Put each finding on its line with mcp__github_inline_comment__create_inline_comment (confirmed: true):
+            what goes wrong, when, and the fix. Don't repeat a comment that's already there.
+          - Finish with one `gh pr comment`. Its first words must be exactly "Ready to merge" or "Needs changes",
+            with no formatting: the next step reads them. Say "Needs changes" if anything has to be fixed first. CI
+            has its own checks, so don't wait for it. Then a sentence or two on why, and anything the owner should
+            try by hand.
+
+    - name: Ready to merge?
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR: ${{ github.event.pull_request.number }}
+        BRANCH: ${{ github.head_ref }}
+        MAIN: ${{ github.event.repository.default_branch }}
+      run: |
+        repo=repos/$GITHUB_REPOSITORY
+        verdict=$(gh api "$repo/issues/$PR/comments?since=$STARTED&per_page=100" --jq '
+          [.[] | select(.user.login == "claude[bot]" and .created_at >= env.STARTED)
+            | .body | capture("^[\\s*#]*(?<v>Ready to merge|Needs changes)").v] | last // ""')
+        case "$verdict" in
+          "Ready to merge") echo "$verdict"; exit 0 ;;
+          "Needs changes") echo "::error::Needs changes: see the review's comments." ;;
+          *) echo "::error::The review didn't finish with a verdict. Re-run this check."; exit 1 ;;
+        esac
+
+        # With both labels on the issue, start one fix for each time the owner put the flow label on. The check stays
+        # red either way: the fix's push starts a new review.
+        issue=${BRANCH#issue-}
+        both=$(gh api "$repo/issues/$issue" --jq '[.labels[].name]
+          | index("flow") != null and index("flow-autofix") != null')
+        [ "$both" = true ] || { echo "No flow-autofix label: waiting for the owner."; exit 1; }
+        since=$(gh api --paginate "$repo/issues/$issue/events?per_page=100" \
+          --jq '.[] | select(.event == "labeled" and .label.name == "flow") | .created_at' | sort | tail -n 1)
+        export since NAME="Autofix #$issue"
+        fixes=$(gh api "$repo/actions/workflows/flow-build.yml/runs?event=workflow_dispatch&per_page=100" \
+          --jq '[.workflow_runs[] | select(.display_title == env.NAME and .created_at >= env.since)] | length')
+        [ "$fixes" = 0 ] || { echo "::notice::Already fixed once automatically: waiting for the owner."; exit 1; }
+        gh api -X POST "$repo/actions/workflows/flow-build.yml/dispatches" -f ref="$MAIN" -f "inputs[issue]=$issue"
+        echo "::notice::Sent back to be fixed."
+        exit 1
