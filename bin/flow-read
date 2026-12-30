@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Prints an issue or pull request for Claude: `flow-read 12`, or `flow-read pr` for $BRANCH's open one. Leaves out what
+# strangers wrote, because on a public project anyone can comment, and Claude can push code. It replaces `gh issue view`
+# and `gh pr view`, which show it all.
+# Shown: the owner, claude[bot] (the build and the review) and codecov[bot]. Others can't take a name ending in [bot].
+set -euo pipefail
+
+n=${1:-}
+repo=repos/$GITHUB_REPOSITORY
+if [ "$n" = pr ]; then
+  n=$(gh api "$repo/pulls?state=open&head=$GITHUB_REPOSITORY_OWNER:$BRANCH" --jq '.[0].number // ""')
+  [ -n "$n" ] || { echo "No open pull request for $BRANCH."; exit 0; }
+fi
+[[ $n =~ ^[0-9]+$ ]] || { echo "Usage: flow-read NUMBER, or flow-read pr" >&2; exit 2; }
+export OWNER=$GITHUB_REPOSITORY_OWNER
+known='def known: .user.login == env.OWNER or .user.login == "claude[bot]" or .user.login == "codecov[bot]";'
+
+gh api "$repo/issues/$n" --jq "$known"'
+  "#\(.number) \(if known then .title else "" end)",
+  "State: \(.state). By: \(.user.login). Labels: \([.labels[].name] | join(", "))", "",
+  if known then .body // "(no text)" else "(Written by someone else, so its title and text are left out.)" end'
+
+list() { # a heading, a path and how to print each entry; nothing when there are none
+  local out
+  out=$(gh api --paginate "$repo/$2" --jq "$known $3") || { echo "flow-read: couldn't read $2" >&2; return 1; }
+  [ -z "$out" ] || printf '\n== %s\n%s\n' "$1" "$out"
+}
+line='.[] | "#\(.number) [\(.state)] \(if known then .title else "(by someone else)" end)"'
+said='.[] | select(known) | "--- \(.user.login), \(.created_at // .submitted_at)'
+list "Sub-issues" "issues/$n/sub_issues?per_page=100" "$line"
+list "Blocked by" "issues/$n/dependencies/blocked_by?per_page=100" "$line"
+list "Comments" "issues/$n/comments?per_page=100" "$said"'\n\(.body)"'
+if [ "$(gh api "$repo/issues/$n" --jq 'has("pull_request")')" = true ]; then
+  list "Reviews" "pulls/$n/reviews?per_page=100" '.[] | select(known and .body != "") | "--- \(.user.login), \(.submitted_at): \(.state)\n\(.body)"'
+  list "Comments on lines" "pulls/$n/comments?per_page=100" "$said"', \(.path):\(.line // .original_line)\n\(.body)"'
+fi

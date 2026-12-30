@@ -3,7 +3,7 @@
 # requires-python = ">=3.12"
 # dependencies = ["pyyaml"]
 # ///
-"""Runs the actions' own shell steps with a stand-in for gh. Needs bash, git and jq. Claude and GitHub aren't called."""
+"""Runs the actions' own shell steps and flow-read with a stand-in for gh. Needs bash, git and jq. Claude and GitHub aren't called."""
 import json
 import os
 import re
@@ -46,14 +46,14 @@ def run(action, step, cwd=None, env=None, **answers):
     return done.returncode, done.stdout + ((d / "env").read_text() if (d / "env").exists() else ""), sent
 
 
-def review(said, labels=("flow", "flow-autofix"), on=("10:00",), fixes=(), by="claude[bot]"):
+def review(said, labels=("flow", "flow-autofix"), on=("10:00",), fixes=(), by="claude[bot]", branch="issue-90"):
     at = "2026-01-01T{}:00Z".format
     return run("review", "Ready to merge?", comments=[{"user": {"login": by}, "created_at": at("12:00"), "body": said}],
                issues={"labels": [{"name": n} for n in labels]},
                events=[{"event": "labeled", "label": {"name": "flow"}, "created_at": at(t)} for t in on]
                + [{"event": "labeled", "label": {"name": "bug"}, "created_at": at("23:00")}, {"event": "closed"}],
                runs={"workflow_runs": [{"display_title": n, "created_at": at(t)} for n, t in fixes]},
-               env={"PR": "7", "BRANCH": "issue-90", "MAIN": "main", "STARTED": at("11:59")})
+               env={"PR": "7", "BRANCH": branch, "MAIN": "main", "STARTED": at("11:59")})
 
 
 # the verdict
@@ -69,6 +69,61 @@ assert review("Needs changes", on=("10:00", "11:30"), fixes=[("Autofix #90", "11
 for more in ({"labels": ["flow"]}, {"labels": ["flow-autofix"]}, {"labels": []}, {"fixes": [("Autofix #90", "11:00")]}):
     code, out, sent = review("Needs changes", **more)
     assert code == 1 and "waiting for the owner" in out and not sent, (more, out)
+# a session's own pull request has no issue to send back, whatever its branch is called
+for branch in ("feat/x", "issue-90-more", "issue-"):
+    code, out, sent = review("Needs changes", branch=branch)
+    assert code == 1 and "waiting for the owner" in out and not sent, (branch, out)
+    assert review("Ready to merge", branch=branch)[0] == 0
+
+
+def read(number="7", issue_by="me", pull=True, open_pulls=()):
+    """What flow-read prints when the owner, the bots and a stranger have all written."""
+    who = ("me", "claude[bot]", "codecov[bot]", "stranger", "claude")
+    say = lambda kind: [{"user": {"login": w}, "created_at": "T", "submitted_at": "T", "state": "COMMENTED", "path": "a.py",
+                         "line": 1, "original_line": 1, "body": f"{kind} by {w}."} for w in who]
+    links = lambda kind: [{"number": i, "state": "open", "title": f"{kind} by {w}.", "user": {"login": w}}
+                          for i, w in enumerate(who)]
+    issue = {"number": 7, "title": "The title", "body": "The text", "state": "open", "user": {"login": issue_by},
+             "labels": [{"name": "flow"}], **({"pull_request": {}} if pull else {})}
+    d = Path(tempfile.mkdtemp())
+    for name, answer in {"issues/7": issue, "issues/7/sub_issues": links("sub"), "issues/7/dependencies/blocked_by":
+                         links("blocker"), "issues/7/comments": say("comment"), "pulls/7/reviews": say("review"),
+                         "pulls/7/comments": say("line"), "pulls": open_pulls}.items():
+        (d / (name.replace("/", "_") + ".json")).write_text(json.dumps(answer))
+    (d / "gh").write_text('''#!/usr/bin/env python3
+import os, subprocess, sys
+a = sys.argv
+path = next(x for x in a if x.startswith("repos/me/app/")).removeprefix("repos/me/app/").split("?")[0]
+file = os.environ["D"] + "/" + path.replace("/", "_") + ".json"
+sys.exit(subprocess.run(["jq", "-r", a[a.index("--jq") + 1], file]).returncode)
+''')
+    (d / "gh").chmod(0o755)
+    done = subprocess.run([HERE / "bin/flow-read", number], text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env={
+        **os.environ, "PATH": f"{d}:{os.environ['PATH']}", "D": str(d), "GITHUB_REPOSITORY": "me/app",
+        "GITHUB_REPOSITORY_OWNER": "me", "BRANCH": "issue-5"})
+    return done.returncode, done.stdout
+
+
+# flow-read: all of what the owner and the known bots wrote, and nothing of anyone else's
+code, out = read()
+assert code == 0 and "The title" in out and "The text" in out, out
+for kind in ("sub", "blocker", "comment", "review", "line"):
+    for who in ("me", "claude[bot]", "codecov[bot]"):
+        assert f"{kind} by {who}." in out, (kind, who, out)
+    for who in ("stranger", "claude"):
+        assert f"{kind} by {who}." not in out, (kind, who, out)
+code, out = read(issue_by="stranger", pull=False)
+assert code == 0 and "The title" not in out and "The text" not in out and "comment by me." in out, out
+assert "review by" not in out and "line by" not in out
+assert read("7 --web")[0] == 2
+assert read("pr", open_pulls=[{"number": 7}]) == read()
+assert read("pr") == (0, "No open pull request for issue-5.\n")
+# and gh's own commands, which show it all, are denied
+for name in ("build", "review"):
+    args = next(s["with"]["claude_args"] for s in ACTIONS[name]["runs"]["steps"] if "claude-code-action" in s.get("uses", ""))
+    allowed, denied = args.split("--disallowedTools")
+    assert "Bash(flow-read:*)" in allowed
+    assert all(f"Bash(gh {c}:*)" in denied for c in ("issue view", "issue list", "pr view", "pr list", "api")), name
 
 # the branch, new and carried on, and what failed in CI on it
 repo = Path(tempfile.mkdtemp())
