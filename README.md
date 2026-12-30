@@ -1,7 +1,8 @@
 # flow-actions
 
 What the `flow` label does, shared by all my projects. Putting `flow` on an issue has Claude build it, open a pull
-request and review that. A change on `main` here applies to every project's next run.
+request and review that. The features and fixes I open from my own sessions get the same review. A change on `main` here
+applies to every project's next run.
 
 | Action | Does |
 |---|---|
@@ -11,6 +12,14 @@ request and review that. A change on `main` here applies to every project's next
 
 With the `flow-autofix` label next to `flow`, the first "Needs changes" starts one fix by itself. Putting `flow` on again
 allows one more.
+
+A pull request that `flow` built is reviewed after every push. One of mine is reviewed once, when it's opened or leaves
+draft, and only if its title starts with `feat`, `fix`, `refactor` or `perf`. For another review, turn it into a draft and
+back. A push after the review shows the check as skipped, not as passed.
+
+Claude reads issues and pull requests with `bin/flow-read`, which leaves out what strangers wrote: on a public project
+anyone can comment, and the build can push code. To have `flow` build an issue someone else opened, say in a comment what
+to build, or open your own.
 
 This repo is public because a public project can't use a private repo's actions. It holds no secrets.
 
@@ -74,16 +83,17 @@ jobs:
 ```yaml
 name: Flow review
 
-# Claude reviews the pull requests that flow-build.yml opens. How is in mcosgriff/flow-actions.
+# Claude reviews the pull requests that flow-build.yml opens (issue-N) after every push, and the owner's own features and
+# fixes once. For another review of those, turn the pull request into a draft and back. How is in mcosgriff/flow-actions.
 # Claude's action refuses to run unless this file is the same as the one on main.
 
 on:
   pull_request:
-    types: [opened, synchronize]
+    types: [opened, synchronize, ready_for_review]
 
 concurrency:
   group: flow-review-${{ github.event.pull_request.number }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ startsWith(github.head_ref, 'issue-') }} # a push must not cancel the only review of the others
 
 permissions:
   actions: write # to start the automatic fix
@@ -96,8 +106,13 @@ jobs:
   review:
     name: Review the pull request
     if: >-
-      startsWith(github.head_ref, 'issue-') &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft &&
+      (startsWith(github.head_ref, 'issue-') ||
+      (github.event.action != 'synchronize' &&
+      github.event.pull_request.user.login == github.repository_owner &&
+      (startsWith(github.event.pull_request.title, 'feat') || startsWith(github.event.pull_request.title, 'fix') ||
+      startsWith(github.event.pull_request.title, 'refactor') || startsWith(github.event.pull_request.title, 'perf'))))
     runs-on: [self-hosted, linux, pool]
     timeout-minutes: 30
     steps:
@@ -110,4 +125,4 @@ A project that only allows pinned actions uses a commit's full SHA instead of `m
 
 ## Test
 
-`./test.py` runs the shell steps with a stand-in for GitHub.
+`./test.py` runs the shell steps and `flow-read` with a stand-in for GitHub.

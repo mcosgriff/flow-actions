@@ -1,5 +1,5 @@
 name: Flow review
-description: Claude (Opus) reviews the pull request. Fails on "Needs changes", and with flow-autofix has it fixed once.
+description: Claude (Opus) reviews a pull request. Fails on "Needs changes", and with flow-autofix has flow's own fixed once.
 
 inputs:
   claude-token:
@@ -17,18 +17,27 @@ runs:
       shell: bash
       run: echo "STARTED=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
 
+    # flow-read shows Claude an issue or pull request without what strangers wrote.
+    - name: Add flow-read
+      shell: bash
+      env:
+        HERE: ${{ github.action_path }}
+      run: realpath "$HERE/../bin" >> "$GITHUB_PATH"
+
     - uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
       with:
         claude_code_oauth_token: ${{ inputs.claude-token }}
         allowed_bots: claude # the build opens the pull request as claude[bot]
         claude_args: |
           --model opus
-          --allowedTools "Read,Grep,Glob,mcp__github_inline_comment__create_inline_comment,Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr comment:*),Bash(gh issue view:*)"
+          --allowedTools "Read,Grep,Glob,mcp__github_inline_comment__create_inline_comment,Bash(flow-read:*),Bash(gh pr diff:*),Bash(gh pr comment:*)"
+          --disallowedTools "Bash(gh issue view:*),Bash(gh issue list:*),Bash(gh pr view:*),Bash(gh pr list:*),Bash(gh api:*)"
         prompt: |
           Review pull request #${{ github.event.pull_request.number }} of ${{ github.repository }}. Its code is
           checked out here. You can only read and comment.
 
-          - Read the pull request, its earlier comments, and the issues it closes.
+          - `flow-read N` prints an issue or pull request with its comments, without what strangers wrote. Read the pull
+            request, its earlier comments and the issues it closes with it, and the changes with `gh pr diff`.
           - Look for bugs, for anything the issues ask for that's missing or different, and for broken CLAUDE.md
             rules. Check each finding against the code before you report it. Leave out style and anything the linters
             or tests catch.
@@ -56,6 +65,9 @@ runs:
           "Needs changes") echo "::error::Needs changes: see the review's comments." ;;
           *) echo "::error::The review didn't finish with a verdict. Re-run this check."; exit 1 ;;
         esac
+
+        # Only flow's own branches have an issue to send back. A session's pull request waits for its session.
+        [[ $BRANCH =~ ^issue-[0-9]+$ ]] || { echo "Not built by flow: waiting for the owner."; exit 1; }
 
         # With both labels on the issue, start one fix for each time the owner put the flow label on. The check stays
         # red either way: the fix's push starts a new review.
