@@ -21,6 +21,10 @@ Claude reads issues and pull requests with `bin/flow-read`, which leaves out wha
 anyone can comment, and the build can push code. To have `flow` build an issue someone else opened, say in a comment what
 to build, or open your own.
 
+A fix gets each step that failed in CI, from its command to its error. It answers every open point, merges `main` only
+when the pull request conflicts with it, and corrects the pull request's text with `bin/flow-describe`. It never changes
+`.github/workflows`: that stays with me.
+
 This repo is public because a public project can't use a private repo's actions. It holds no secrets.
 
 ## In a project
@@ -125,4 +129,4 @@ A project that only allows pinned actions uses a commit's full SHA instead of `m
 
 ## Test
 
-`./test.py` runs the shell steps and `flow-read` with a stand-in for GitHub.
+`./test.py` runs the shell steps, `flow-read` and `flow-describe` with a stand-in for GitHub.
