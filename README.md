@@ -12,7 +12,7 @@ applies to every project's next run.
 | `fix` | Your `/fix` comment on the pull request sends it back to `build` |
 
 With the `flow-autofix` label next to `flow`, "Needs changes" starts a fix by itself, up to 3 times. When no fix starts,
-the pull request gets a comment that it's waiting for you, and why.
+or one ends without a push, the pull request gets a comment that it's waiting for you, and why.
 
 Commenting `/fix` on the pull request sends it back at any time, with or without `flow-autofix`. What you write after it
 is read too, such as `/fix and leave out the winterizer`. Any other comment starts nothing. `/fix`, or putting `flow` on
@@ -65,7 +65,7 @@ permissions:
   actions: read
   contents: read
   issues: read
-  pull-requests: read
+  pull-requests: write # to say that a fix ended without a push
   id-token: write
 
 jobs:

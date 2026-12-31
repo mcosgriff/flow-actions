@@ -22,7 +22,7 @@ if "-X" in a:
     open(d + "/sent", "a").write(" ".join(a[1:]) + "\\n")
     sys.exit()
 path = next((x for x in a if x.startswith("repos/")), "pr-list")
-name = next(n for n in ("logs", "/jobs", "/runs?", "/events", "/comments", "/pulls/", "pr-list", "/issues/") if n in path)
+name = next(n for n in ("logs", "/jobs", "/runs?", "/events", "/comments", "/pulls/", "/pulls?", "pr-list", "/issues/") if n in path)
 file = f"{d}/{name.strip('/?')}.json"
 if "--jq" not in a:
     sys.exit(print(open(file).read()))
@@ -224,6 +224,18 @@ assert "Bash(flow-describe:*)" in build and "Bash(gh pr edit" not in build
 
 for found, code in (([{"url": "https://x/1"}], 0), ([], 1)):
     assert run("build", "There is a pull request", env={"BRANCH": "issue-5"}, pr_list=found)[0] == code
+
+# a fix that ends without a push says that it waits, as no new review starts
+def pull(sha):
+    return [{"number": 7, "head": {"sha": sha}}]
+
+
+for pulls, before in ((pull("aaa"), "aaa"), ([], "")):
+    code, out, sent = run("build", "Note the last push", env={"BRANCH": "issue-5"}, pulls=pulls)
+    assert code == 0 and out == f"BEFORE={before}\n" and not sent, out
+for pulls, waits in ((pull("bbb"), False), ([], False), (pull("aaa"), True)):
+    code, out, sent = run("build", "The fix was pushed", env={"BRANCH": "issue-5", "BEFORE": "aaa"}, pulls=pulls)
+    assert code == waits and ("repos/me/app/issues/7/comments" in sent and "**Waiting for you.**" in sent and "`/fix`" in sent) == waits, (out, sent)
 
 # a project that only allows pinned actions checks the ones in here too, and every shell step has to name its shell
 for name, action in ACTIONS.items():
