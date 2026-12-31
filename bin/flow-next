@@ -1,0 +1,194 @@
+#!/usr/bin/env bash
+# Decides what happens next to a pull request that flow built, so that it never just stops:
+#   flow-next verdict    prints the review's verdict since $STARTED, or nothing
+#   flow-next reviewed   after a review: a fix, if it needs changes or CI has failed
+#   flow-next ci         after a CI run failed: a fix, if the review is happy with that commit
+#   flow-next after      after a fix that pushed nothing: another review, or one more try if the fix broke off
+#   flow-next going      the owner sent it back with /fix, so it no longer waits
+# When it can't go on, it says so on the pull request and labels it flow-waiting, until a fix starts or a review is happy.
+# Claude isn't allowed to run this.
+set -euo pipefail
+
+repo=repos/$GITHUB_REPOSITORY
+builds=$repo/actions/workflows/flow-build.yml
+
+note() { echo "::notice::$1"; }
+
+no_longer_waits() { # it's fine if the label isn't there
+  gh api -X DELETE "$repo/issues/$PR/labels/flow-waiting" --silent 2> /dev/null || true
+}
+
+# Comments once per review, as several CI runs can fail on the same commit. SINCE is when that review started. $2 is what
+# the owner can do, if that isn't /fix.
+wait_for_owner() {
+  local next=${2:-"Comment \`/fix\` to send it back, with anything you want to add after it."}
+  export BODY="**Waiting for you.** $1 $next"
+  note "$1 Waiting for the owner."
+  gh api -X POST "$repo/issues/$PR/labels" --silent -f "labels[]=flow-waiting" ||
+    echo "::warning::Couldn't add the flow-waiting label. Does this project have it?"
+  local said
+  said=$(gh api "$repo/issues/$PR/comments?since=$SINCE&per_page=100" --jq '
+    [.[] | select(.user.login == "github-actions[bot]" and .body == env.BODY and .created_at >= env.SINCE)] | length')
+  [ "$said" -gt 0 ] || gh api -X POST "$repo/issues/$PR/comments" --silent -f "body=$BODY"
+}
+
+has_labels() { # all of these on the issue
+  local on name
+  on=$(gh api "$repo/issues/$ISSUE" --jq '.labels[].name') || exit 1 # called in an if, where set -e is off
+  for name; do grep -qxF -- "$name" <<< "$on" || return 1; done
+}
+
+start_fix() {
+  gh api -X POST "$builds/dispatches" -f ref="$MAIN" -f "inputs[issue]=$ISSUE" "$@"
+  no_longer_waits
+}
+
+fix_runs() { # this issue's fixes, as "STATUS CREATED", without the run this is part of
+  NAME="Autofix #$ISSUE" gh api "$builds/runs?event=workflow_dispatch&per_page=100" --jq '.workflow_runs[]
+    | select(.display_title == env.NAME and "\(.id)" != env.GITHUB_RUN_ID) | "\(.status) \(.created_at)"'
+}
+
+# With both labels on the issue, up to 3 fixes since the owner last put the flow label on or commented /fix, whatever
+# started them. $1 says what's wrong, $2 the same after that many fixes.
+send_back() {
+  local labelled asked since runs fixes
+  if ! has_labels flow flow-autofix; then
+    wait_for_owner "$1, and issue #$ISSUE doesn't have both flow labels."
+    return
+  fi
+  runs=$(fix_runs)
+  # It reads the comments and CI when it starts, so one that's still waiting will see this too.
+  if grep -qE '^(queued|pending|waiting|requested) ' <<< "$runs"; then
+    note "A fix is already waiting to start."
+    return
+  fi
+  labelled=$(gh api --paginate "$repo/issues/$ISSUE/events?per_page=100" \
+    --jq '.[] | select(.event == "labeled" and .label.name == "flow") | .created_at')
+  asked=$(gh api --paginate "$repo/issues/$PR/comments?per_page=100" --jq '.[]
+    | select(.user.login == env.GITHUB_REPOSITORY_OWNER and (.body | test("^/fix\\b"; "i"))) | .created_at')
+  since=$(printf '%s\n' "$labelled" "$asked" | sort | tail -n 1)
+  fixes=$(awk -v since="$since" 'NF && $2 >= since { n++ } END { print n + 0 }' <<< "$runs")
+  if [ "$fixes" -ge 3 ]; then
+    wait_for_owner "$2 after $fixes fixes."
+    return
+  fi
+  start_fix
+  note "Sent back to be fixed."
+}
+
+# Whether a commit's checks have a failure already. Each workflow counts with its newest run. Only GitHub Actions: a
+# check from elsewhere, such as Codecov's, has no log that a fix could read.
+ci_failed() {
+  local failed
+  failed=$(gh api "$repo/actions/runs?head_sha=$1&event=pull_request&per_page=100" --jq '
+    [.workflow_runs[] | select(.name | startswith("Flow ") | not)] | group_by(.workflow_id) | map(max_by(.created_at))
+    | any(.conclusion == "failure" or .conclusion == "timed_out")') || exit 1
+  [ "$failed" = true ]
+}
+
+latest_review() { # of a commit, as "ID STATUS CONCLUSION STARTED"
+  gh api "$repo/actions/workflows/flow-review.yml/runs?event=pull_request&head_sha=$1&per_page=100" --jq '
+    [.workflow_runs[] | select(.conclusion != "skipped")] | max_by(.run_started_at) // empty
+    | "\(.id) \(.status) \(.conclusion) \(.run_started_at)"'
+}
+
+open_pull() { # the branch's, as "NUMBER HEAD"
+  gh api "$repo/pulls?state=open&head=$GITHUB_REPOSITORY_OWNER:$1" --jq '.[0] // empty | "\(.number) \(.head.sha)"'
+}
+
+case "${1:-}" in
+  verdict)
+    gh api "$repo/issues/$PR/comments?since=$STARTED&per_page=100" --jq '
+      [.[] | select(.user.login == "claude[bot]" and .created_at >= env.STARTED)
+        | .body | capture("^[\\s*#]*(?<v>Ready to merge|Needs changes)").v] | last // ""'
+    ;;
+
+  reviewed) # PR, BRANCH, SHA, MAIN, STARTED. Red unless it's ready to merge: a fix's push starts a new review.
+    export SINCE=$STARTED
+    verdict=$("$0" verdict)
+    flows=true
+    [[ $BRANCH =~ ^issue-[0-9]+$ ]] || flows=false # a session's pull request waits for its session
+    ISSUE=${BRANCH#issue-}
+    case "$verdict" in
+      "Ready to merge")
+        echo "$verdict"
+        no_longer_waits
+        # CI that fails later is up to `flow-next ci`.
+        if [ $flows = true ] && ci_failed "$SHA"; then
+          send_back "The review is happy, but CI failed" "The review is happy, but CI still fails"
+        fi
+        ;;
+      "Needs changes")
+        echo "::error::Needs changes: see the review's comments."
+        if [ $flows = true ]; then
+          send_back "The review found something to fix" "The review still finds something to fix"
+        else
+          echo "Not built by flow: waiting for the owner."
+        fi
+        exit 1
+        ;;
+      *)
+        echo "::error::The review ended twice without a verdict. Re-run this check."
+        wait_for_owner "The review ended twice without a verdict." "Re-run its check to have another."
+        exit 1
+        ;;
+    esac
+    ;;
+
+  ci) # BRANCH, SHA, MAIN
+    [[ $BRANCH =~ ^issue-[0-9]+$ ]] || { note "Not built by flow."; exit 0; }
+    ISSUE=${BRANCH#issue-}
+    sleep "${WAIT:-20}" # a review that's just ending may have missed this failure
+    pull=$(open_pull "$BRANCH")
+    [ -n "$pull" ] || { note "No open pull request."; exit 0; }
+    read -r PR head <<< "$pull"
+    [ "$head" = "$SHA" ] || { note "There's a newer commit."; exit 0; }
+    ci_failed "$SHA" || { note "It has passed since."; exit 0; }
+    review=$(latest_review "$SHA")
+    [ -n "$review" ] || { note "Not reviewed yet."; exit 0; }
+    read -r _ _ conclusion SINCE <<< "$review"
+    export SINCE
+    # A review that's still going looks at CI itself, and one that needs changes has started a fix, which reads CI too.
+    [ "$conclusion" = success ] || { note "The review isn't happy yet, so the next step is its own."; exit 0; }
+    send_back "The review is happy, but CI failed" "The review is happy, but CI still fails"
+    ;;
+
+  after) # ISSUE, RESULT (of the build job), RETRY (whether this was the second try), MAIN
+    pull=$(open_pull "issue-$ISSUE")
+    [ -n "$pull" ] || { note "No open pull request."; exit 0; }
+    read -r PR head <<< "$pull"
+    review=$(latest_review "$head")
+    [ -n "$review" ] || { note "The last commit has no review yet: its push starts one."; exit 0; }
+    read -r review status conclusion SINCE <<< "$review"
+    export SINCE
+    [ "$status" = completed ] || { note "A review is already on its way."; exit 0; }
+    ended=$(gh api "$repo/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" \
+      --jq '[.jobs[] | select(.name == "Build the issue") | .completed_at // empty] | last // ""')
+    [ -z "$ended" ] || [[ $SINCE < $ended ]] || { note "It has been reviewed since."; exit 0; }
+
+    if [ "$RESULT" != success ]; then
+      runs=$(fix_runs)
+      if grep -qE '^(queued|pending|waiting|requested) ' <<< "$runs"; then
+        note "Another fix is already waiting to start."
+      elif [ "$RETRY" = true ]; then
+        wait_for_owner "The fix broke off twice."
+      elif ! has_labels flow; then
+        wait_for_owner "The fix broke off, and issue #$ISSUE no longer has the flow label."
+      else
+        start_fix -f "inputs[retry]=true"
+        note "The fix broke off: trying once more."
+      fi
+    elif [ "$conclusion" != success ]; then
+      gh api -X POST "$repo/actions/runs/$review/rerun" --silent
+      note "Nothing was pushed: the review reads the answer."
+    elif ci_failed "$head"; then
+      wait_for_owner "The review is happy, but CI still fails and the fix pushed nothing."
+    fi
+    ;;
+
+  going) # PR
+    no_longer_waits
+    ;;
+
+  *) echo "Usage: flow-next verdict|reviewed|ci|after|going" >&2; exit 2 ;;
+esac

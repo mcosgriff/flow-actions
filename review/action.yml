@@ -24,73 +24,80 @@ runs:
         HERE: ${{ github.action_path }}
       run: realpath "$HERE/../bin" >> "$GITHUB_PATH"
 
-    - uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
+    # Once for both tries.
+    - name: What Claude is asked
+      id: ask
+      shell: bash
+      env:
+        PR: ${{ github.event.pull_request.number }}
+      run: |
+        {
+          echo 'args<<END_OF_ARGS'
+          cat <<'END'
+        --model opus
+        --allowedTools "Read,Grep,Glob,mcp__github_inline_comment__create_inline_comment,Bash(flow-read:*),Bash(gh pr diff:*),Bash(gh pr comment:*)"
+        --disallowedTools "Bash(gh issue view:*),Bash(gh issue list:*),Bash(gh pr view:*),Bash(gh pr list:*),Bash(gh api:*)"
+        END
+          echo END_OF_ARGS
+          echo 'prompt<<END_OF_PROMPT'
+          sed "s|PR_NUMBER|$PR|; s|REPOSITORY|$GITHUB_REPOSITORY|" <<'END'
+        Review pull request #PR_NUMBER of REPOSITORY. Its code is
+        checked out here. You can only read and comment.
+
+        - `flow-read N` prints an issue or pull request with its comments, without what strangers wrote. Read the pull
+          request, its earlier comments and the issues it closes with it, and the changes with `gh pr diff`.
+        - Look for bugs, for anything the issues ask for that's missing or different, and for broken CLAUDE.md
+          rules. Check each finding against the code before you report it. Leave out style and anything the linters
+          or tests catch.
+        - Put each finding on its line with mcp__github_inline_comment__create_inline_comment (confirmed: true):
+          what goes wrong, when, and the fix. Don't repeat a comment that's already there.
+        - Finish with one `gh pr comment`. Its first words must be exactly "Ready to merge" or "Needs changes",
+          with no formatting: the next step reads them. Say "Needs changes" if anything has to be fixed first. CI
+          has its own checks, so don't wait for it. Then a sentence or two on why, and anything the owner should
+          try by hand.
+        END
+          echo END_OF_PROMPT
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Review
+      continue-on-error: true
+      uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
       with:
         claude_code_oauth_token: ${{ inputs.claude-token }}
         allowed_bots: claude # the build opens the pull request as claude[bot]
-        claude_args: |
-          --model opus
-          --allowedTools "Read,Grep,Glob,mcp__github_inline_comment__create_inline_comment,Bash(flow-read:*),Bash(gh pr diff:*),Bash(gh pr comment:*)"
-          --disallowedTools "Bash(gh issue view:*),Bash(gh issue list:*),Bash(gh pr view:*),Bash(gh pr list:*),Bash(gh api:*)"
-        prompt: |
-          Review pull request #${{ github.event.pull_request.number }} of ${{ github.repository }}. Its code is
-          checked out here. You can only read and comment.
+        claude_args: ${{ steps.ask.outputs.args }}
+        prompt: ${{ steps.ask.outputs.prompt }}
 
-          - `flow-read N` prints an issue or pull request with its comments, without what strangers wrote. Read the pull
-            request, its earlier comments and the issues it closes with it, and the changes with `gh pr diff`.
-          - Look for bugs, for anything the issues ask for that's missing or different, and for broken CLAUDE.md
-            rules. Check each finding against the code before you report it. Leave out style and anything the linters
-            or tests catch.
-          - Put each finding on its line with mcp__github_inline_comment__create_inline_comment (confirmed: true):
-            what goes wrong, when, and the fix. Don't repeat a comment that's already there.
-          - Finish with one `gh pr comment`. Its first words must be exactly "Ready to merge" or "Needs changes",
-            with no formatting: the next step reads them. Say "Needs changes" if anything has to be fixed first. CI
-            has its own checks, so don't wait for it. Then a sentence or two on why, and anything the owner should
-            try by hand.
+    # Claude sometimes breaks off, or ends without the comment that the next step reads. Once more, then the owner.
+    - name: Is there a verdict?
+      id: first
+      shell: bash
+      env:
+        HERE: ${{ github.action_path }}
+        GH_TOKEN: ${{ github.token }}
+        PR: ${{ github.event.pull_request.number }}
+      run: |
+        verdict=$("$HERE/../bin/flow-next" verdict)
+        echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
+        [ -n "$verdict" ] || echo "::warning::The review ended without a verdict: trying once more."
+
+    - name: Review once more
+      if: steps.first.outputs.verdict == ''
+      continue-on-error: true
+      uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
+      with:
+        claude_code_oauth_token: ${{ inputs.claude-token }}
+        allowed_bots: claude # the build opens the pull request as claude[bot]
+        claude_args: ${{ steps.ask.outputs.args }}
+        prompt: ${{ steps.ask.outputs.prompt }}
 
     - name: Ready to merge?
       shell: bash
       env:
+        HERE: ${{ github.action_path }}
         GH_TOKEN: ${{ github.token }}
         PR: ${{ github.event.pull_request.number }}
         BRANCH: ${{ github.head_ref }}
+        SHA: ${{ github.event.pull_request.head.sha }}
         MAIN: ${{ github.event.repository.default_branch }}
-      run: |
-        repo=repos/$GITHUB_REPOSITORY
-        verdict=$(gh api "$repo/issues/$PR/comments?since=$STARTED&per_page=100" --jq '
-          [.[] | select(.user.login == "claude[bot]" and .created_at >= env.STARTED)
-            | .body | capture("^[\\s*#]*(?<v>Ready to merge|Needs changes)").v] | last // ""')
-        case "$verdict" in
-          "Ready to merge") echo "$verdict"; exit 0 ;;
-          "Needs changes") echo "::error::Needs changes: see the review's comments." ;;
-          *) echo "::error::The review didn't finish with a verdict. Re-run this check."; exit 1 ;;
-        esac
-
-        # Only flow's own branches have an issue to send back. A session's pull request waits for its session.
-        [[ $BRANCH =~ ^issue-[0-9]+$ ]] || { echo "Not built by flow: waiting for the owner."; exit 1; }
-
-        # With both labels on the issue, start a fix, up to 3 since the owner last put the flow label on or commented
-        # /fix. After that, say on the pull request that it waits. The check stays red either way: the fix's push starts
-        # a new review.
-        wait_for_owner() {
-          echo "::notice::$1 Waiting for the owner."
-          gh api -X POST "$repo/issues/$PR/comments" --silent \
-            -f "body=**Waiting for you.** $1 Comment \`/fix\` to send it back, with anything you want to add after it."
-          exit 1
-        }
-        issue=${BRANCH#issue-}
-        both=$(gh api "$repo/issues/$issue" --jq '[.labels[].name]
-          | index("flow") != null and index("flow-autofix") != null')
-        [ "$both" = true ] || wait_for_owner "The review found something to fix, and issue #$issue doesn't have both flow labels."
-        labelled=$(gh api --paginate "$repo/issues/$issue/events?per_page=100" \
-          --jq '.[] | select(.event == "labeled" and .label.name == "flow") | .created_at')
-        asked=$(gh api --paginate "$repo/issues/$PR/comments?per_page=100" --jq '.[]
-          | select(.user.login == env.GITHUB_REPOSITORY_OWNER and (.body | test("^/fix\\b"; "i"))) | .created_at')
-        since=$(printf '%s\n' "$labelled" "$asked" | sort | tail -n 1)
-        export since NAME="Autofix #$issue"
-        fixes=$(gh api "$repo/actions/workflows/flow-build.yml/runs?event=workflow_dispatch&per_page=100" \
-          --jq '[.workflow_runs[] | select(.display_title == env.NAME and .created_at >= env.since)] | length')
-        [ "$fixes" -lt 3 ] || wait_for_owner "The review still finds something to fix after $fixes fixes."
-        gh api -X POST "$repo/actions/workflows/flow-build.yml/dispatches" -f ref="$MAIN" -f "inputs[issue]=$issue"
-        echo "::notice::Sent back to be fixed."
-        exit 1
+      run: '"$HERE/../bin/flow-next" reviewed'

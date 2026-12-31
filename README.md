@@ -9,10 +9,20 @@ applies to every project's next run.
 | `start` | Checks out the issue's branch, `issue-N`, or starts it |
 | `build` | Sonnet builds the issue, or fixes what the review and CI found, and there has to be a pull request at the end |
 | `review` | Opus reviews the pull request. The check is red on "Needs changes" |
+| `after` | After a fix that pushed nothing, has it reviewed again. After one that broke off, tries once more |
+| `ci` | When CI fails on a commit that the review is happy with, sends it back to `build` |
 | `fix` | Your `/fix` comment on the pull request sends it back to `build` |
 
-With the `flow-autofix` label next to `flow`, "Needs changes" starts a fix by itself, up to 3 times. When no fix starts,
-the pull request gets a comment that it's waiting for you, and why.
+With the `flow-autofix` label next to `flow`, "Needs changes" starts a fix by itself, and so does CI that fails after
+"Ready to merge": up to 3 fixes, counted together. A fix that pushes nothing is reviewed again, because its answer may
+settle it. A review that ends without a verdict and a fix that breaks off are each tried once more. That one try comes
+on top of the 3, but counts as one of them for the next.
+
+When it can't go on by itself, the pull request gets a comment that it's waiting for you, and why, and the `flow-waiting`
+label. The label goes when a fix starts or a review is happy. All that are waiting, in every project:
+[`is:open is:pr label:flow-waiting user:@me`](https://github.com/pulls?q=is%3Aopen+is%3Apr+label%3Aflow-waiting+user%3A%40me).
+CI counts only as far as it's GitHub Actions: a check from elsewhere, such as Codecov's, starts no fix. A review that runs
+into its job's time limit isn't tried again either: re-run it.
 
 Commenting `/fix` on the pull request sends it back at any time, with or without `flow-autofix`. What you write after it
 is read too, such as `/fix and leave out the winterizer`. Any other comment starts nothing. `/fix`, or putting `flow` on
@@ -34,8 +44,8 @@ This repo is public because a public project can't use a private repo's actions.
 
 ## In a project
 
-It needs the Claude GitHub App, the `CLAUDE_CODE_OAUTH_TOKEN` secret and the three files below. The names of the files,
-the `Review the pull request` job and the `Autofix #N` runs have to stay as they are: the review and the
+It needs the Claude GitHub App, the `CLAUDE_CODE_OAUTH_TOKEN` secret, the labels `flow`, `flow-autofix` and `flow-waiting`, and
+the four files below. The names of the files, the `Build the issue` and `Review the pull request` jobs and the `Autofix #N` runs have to stay as they are: the review and the
 [flow board](https://github.com/mcosgriff/claude-flow) look for them.
 
 `.github/workflows/flow-build.yml`, with the project's own runner, setup steps, tools and instructions:
@@ -56,6 +66,10 @@ on:
         description: Number of the issue whose pull request needs fixes
         type: number
         required: true
+      retry:
+        description: Set when the fix before this one broke off, so that it's tried only once more
+        type: boolean
+        default: false
 
 concurrency:
   group: flow-build-${{ inputs.issue || github.event.issue.number }}
@@ -76,15 +90,34 @@ jobs:
       (github.event.label.name == 'flow' && github.event.sender.login == github.repository_owner)
     runs-on: [self-hosted, linux, pool]
     timeout-minutes: 55 # the App's token lasts an hour
+    outputs:
+      pushed: ${{ steps.build.outputs.pushed }}
     steps:
       - uses: mcosgriff/flow-actions/start@main
       - run: uv sync --locked
       - uses: mcosgriff/flow-actions/build@main
+        id: build
         with:
           claude-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           tools: Bash(uv:*)
           instructions: |
             - Follow CLAUDE.md. uv is installed. Add tests, and before you finish run `uv run pytest`.
+
+  # Only after a fix that pushed nothing. A job of its own, because the one that runs Claude may only read.
+  after:
+    name: After a fix
+    needs: build
+    if: "!cancelled() && github.event_name == 'workflow_dispatch' && needs.build.outputs.pushed != 'true'"
+    runs-on: [self-hosted, linux, pool]
+    timeout-minutes: 5
+    permissions:
+      actions: write # to start the review or the fix again
+      issues: read
+      pull-requests: write # to say that it waits
+    steps:
+      - uses: mcosgriff/flow-actions/after@main
+        with:
+          result: ${{ needs.build.result }}
 ```
 
 `.github/workflows/flow-review.yml`, where only the runner differs:
@@ -130,7 +163,43 @@ jobs:
           claude-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
 ```
 
-`.github/workflows/flow-fix.yml`, the same in every project: it runs on GitHub's runner, also where the other two don't.
+`.github/workflows/flow-ci.yml`, with the names of the project's own CI workflows. It works once it's on `main`:
+
+```yaml
+name: Flow CI
+
+# When CI fails on a pull request that flow built and the review is happy with, it goes back to be fixed. How is in
+# mcosgriff/flow-actions.
+
+on:
+  workflow_run:
+    workflows: [CI] # every workflow that checks pull requests, except flow's own
+    types: [completed]
+
+concurrency:
+  group: flow-ci-${{ github.event.workflow_run.head_branch }} # so that two failures don't start two fixes
+  cancel-in-progress: false
+
+permissions:
+  actions: write # to start the fix
+  issues: read
+  pull-requests: write # to say that it waits
+
+jobs:
+  ci:
+    name: Send it back
+    if: >-
+      (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'timed_out') &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      startsWith(github.event.workflow_run.head_branch, 'issue-')
+    runs-on: [self-hosted, linux, pool]
+    timeout-minutes: 5
+    steps:
+      - uses: mcosgriff/flow-actions/ci@main
+```
+
+`.github/workflows/flow-fix.yml`, the same in every project: it runs on GitHub's runner, also where the others don't.
 It's a file of its own so that a fix waits for a build of the same issue that's still running:
 
 ```yaml
@@ -162,4 +231,4 @@ A project that only allows pinned actions uses a commit's full SHA instead of `m
 
 ## Test
 
-`./test.py` runs the shell steps, `flow-read` and `flow-describe` with a stand-in for GitHub.
+`./test.py` runs the shell steps, `flow-read`, `flow-describe` and `flow-next` with a stand-in for GitHub.
