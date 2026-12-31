@@ -130,8 +130,8 @@ jobs:
           claude-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
 ```
 
-`.github/workflows/flow-fix.yml`, where only the runner differs. It's a file of its own so that a fix waits for a build
-of the same issue that's still running:
+`.github/workflows/flow-fix.yml`, the same in every project: it runs on GitHub's runner, also where the other two don't.
+It's a file of its own so that a fix waits for a build of the same issue that's still running:
 
 ```yaml
 name: Flow fix
@@ -152,7 +152,7 @@ jobs:
     if: >-
       github.event.issue.pull_request && startsWith(github.event.comment.body, '/fix') &&
       github.event.comment.user.login == github.repository_owner
-    runs-on: [self-hosted, linux, pool]
+    runs-on: ubuntu-latest # not thelio: the reaction should come at once, even when CI has every runner
     timeout-minutes: 5
     steps:
       - uses: mcosgriff/flow-actions/fix@main
