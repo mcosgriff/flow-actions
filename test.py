@@ -14,7 +14,7 @@ from pathlib import Path
 import yaml
 
 HERE = Path(__file__).resolve().parent
-ACTIONS = {name: yaml.safe_load((HERE / name / "action.yml").read_text()) for name in ("start", "build", "review")}
+ACTIONS = {name: yaml.safe_load((HERE / name / "action.yml").read_text()) for name in ("start", "build", "review", "fix")}
 GH = '''#!/usr/bin/env python3
 import os, subprocess, sys
 a, d = sys.argv, os.environ["D"]
@@ -22,7 +22,7 @@ if "-X" in a:
     open(d + "/sent", "a").write(" ".join(a[1:]) + "\\n")
     sys.exit()
 path = next((x for x in a if x.startswith("repos/")), "pr-list")
-name = next(n for n in ("logs", "/jobs", "/runs?", "/events", "/comments", "pr-list", "/issues/") if n in path)
+name = next(n for n in ("logs", "/jobs", "/runs?", "/events", "/comments", "/pulls/", "pr-list", "/issues/") if n in path)
 file = f"{d}/{name.strip('/?')}.json"
 if "--jq" not in a:
     sys.exit(print(open(file).read()))
@@ -41,14 +41,15 @@ def run(action, step, cwd=None, env=None, **answers):
     done = subprocess.run(["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script], cwd=cwd or d, text=True,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env={
         **os.environ, "PATH": f"{d}:{os.environ['PATH']}", "D": str(d), "GITHUB_REPOSITORY": "me/app",
-        "RUNNER_TEMP": str(d), "GITHUB_ENV": str(d / "env"), "GITHUB_STEP_SUMMARY": str(d / "summary"), **(env or {})})
+        "GITHUB_REPOSITORY_OWNER": "me", "RUNNER_TEMP": str(d), "GITHUB_ENV": str(d / "env"), "GITHUB_STEP_SUMMARY": str(d / "summary"), **(env or {})})
     sent = (d / "sent").read_text() if (d / "sent").exists() else ""
     return done.returncode, done.stdout + ((d / "env").read_text() if (d / "env").exists() else ""), sent
 
 
-def review(said, labels=("flow", "flow-autofix"), on=("10:00",), fixes=(), by="claude[bot]", branch="issue-90"):
+def review(said, labels=("flow", "flow-autofix"), on=("10:00",), fixes=(), by="claude[bot]", branch="issue-90", asked=()):
     at = "2026-01-01T{}:00Z".format
-    return run("review", "Ready to merge?", comments=[{"user": {"login": by}, "created_at": at("12:00"), "body": said}],
+    return run("review", "Ready to merge?", comments=[{"user": {"login": by}, "created_at": at("12:00"), "body": said}]
+               + [{"user": {"login": w}, "created_at": at(t), "body": b} for w, t, b in asked],
                issues={"labels": [{"name": n} for n in labels]},
                events=[{"event": "labeled", "label": {"name": "flow"}, "created_at": at(t)} for t in on]
                + [{"event": "labeled", "label": {"name": "bug"}, "created_at": at("23:00")}, {"event": "closed"}],
@@ -61,19 +62,40 @@ assert review("Ready to merge\n\nAll good") [::2] == (0, "")
 for said, by in (("Looks fine", "claude[bot]"), ("Ready to merge", "someone")):
     code, out, sent = review(said, by=by)
     assert code == 1 and "didn't finish with a verdict" in out and not sent
-# the automatic fix: only with both labels, and once for each time the flow label went on
+# the automatic fix: only with both labels, and up to 3 since the flow label went on or the owner commented /fix
+sent_back = lambda sent: "flow-build.yml/dispatches -f ref=main -f inputs[issue]=90" in sent and "Waiting" not in sent
+three = [("Autofix #90", t) for t in ("10:10", "10:20", "10:30")]
 code, out, sent = review("**Needs changes**: a bug")
-assert code == 1 and "flow-build.yml/dispatches -f ref=main -f inputs[issue]=90" in sent, out
-assert review("Needs changes", fixes=[("Autofix #9", "11:00")])[2]
-assert review("Needs changes", on=("10:00", "11:30"), fixes=[("Autofix #90", "11:00")])[2]
-for more in ({"labels": ["flow"]}, {"labels": ["flow-autofix"]}, {"labels": []}, {"fixes": [("Autofix #90", "11:00")]}):
+assert code == 1 and sent_back(sent), out
+for more in ({"fixes": three[:2]}, {"fixes": [("Autofix #9", "11:00")] * 3}, {"on": ("10:00", "11:30"), "fixes": three},
+             {"asked": [("me", "11:30", "/fix the title too")], "fixes": three},
+             {"asked": [("me", "10:15", "/fix")], "fixes": three}):
     code, out, sent = review("Needs changes", **more)
-    assert code == 1 and "waiting for the owner" in out and not sent, (more, out)
+    assert code == 1 and sent_back(sent), (more, out)
+for more in ({"labels": ["flow"]}, {"labels": ["flow-autofix"]}, {"labels": []}, {"fixes": three},
+             *({"asked": [(who, "11:30", text)], "fixes": three} for who, text in (
+                 ("stranger", "/fix"), ("me", "/fixture"), ("me", "try /fix")))):
+    code, out, sent = review("Needs changes", **more)
+    assert code == 1 and "repos/me/app/issues/7/comments" in sent and "**Waiting for you.**" in sent, (more, out)
+    assert "`/fix`" in sent and "dispatches" not in sent, (more, sent)
 # a session's own pull request has no issue to send back, whatever its branch is called
 for branch in ("feat/x", "issue-90-more", "issue-"):
     code, out, sent = review("Needs changes", branch=branch)
     assert code == 1 and "waiting for the owner" in out and not sent, (branch, out)
     assert review("Ready to merge", branch=branch)[0] == 0
+
+
+def fix(ref="issue-90", state="open", repo="me/app"):
+    return run("fix", "Send it back", pulls={"state": state, "head": {"ref": ref, "repo": {"full_name": repo}}},
+               env={"PR": "7", "COMMENT": "55", "MAIN": "main"})
+
+
+# /fix: only an open pull request that flow built, and the comment gets a reaction
+code, out, sent = fix()
+assert code == 0 and sent_back(sent) and "issues/comments/55/reactions -f content=eyes" in sent, out
+for more in ({"ref": "feat/x"}, {"ref": "issue-90-more"}, {"state": "closed"}, {"repo": "stranger/app"}):
+    code, out, sent = fix(**more)
+    assert code == 1 and not sent, (more, out)
 
 
 def read(number="7", issue_by="me", pull=True, open_pulls=()):

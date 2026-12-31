@@ -1,5 +1,5 @@
 name: Flow review
-description: Claude (Opus) reviews a pull request. Fails on "Needs changes", and with flow-autofix has flow's own fixed once.
+description: Claude (Opus) reviews a pull request. Fails on "Needs changes", and with flow-autofix has flow's own fixed, up to 3 times.
 
 inputs:
   claude-token:
@@ -69,18 +69,28 @@ runs:
         # Only flow's own branches have an issue to send back. A session's pull request waits for its session.
         [[ $BRANCH =~ ^issue-[0-9]+$ ]] || { echo "Not built by flow: waiting for the owner."; exit 1; }
 
-        # With both labels on the issue, start one fix for each time the owner put the flow label on. The check stays
-        # red either way: the fix's push starts a new review.
+        # With both labels on the issue, start a fix, up to 3 since the owner last put the flow label on or commented
+        # /fix. After that, say on the pull request that it waits. The check stays red either way: the fix's push starts
+        # a new review.
+        wait_for_owner() {
+          echo "::notice::$1 Waiting for the owner."
+          gh api -X POST "$repo/issues/$PR/comments" --silent \
+            -f "body=**Waiting for you.** $1 Comment \`/fix\` to send it back, with anything you want to add after it."
+          exit 1
+        }
         issue=${BRANCH#issue-}
         both=$(gh api "$repo/issues/$issue" --jq '[.labels[].name]
           | index("flow") != null and index("flow-autofix") != null')
-        [ "$both" = true ] || { echo "No flow-autofix label: waiting for the owner."; exit 1; }
-        since=$(gh api --paginate "$repo/issues/$issue/events?per_page=100" \
-          --jq '.[] | select(.event == "labeled" and .label.name == "flow") | .created_at' | sort | tail -n 1)
+        [ "$both" = true ] || wait_for_owner "The review found something to fix, and issue #$issue doesn't have both flow labels."
+        labelled=$(gh api --paginate "$repo/issues/$issue/events?per_page=100" \
+          --jq '.[] | select(.event == "labeled" and .label.name == "flow") | .created_at')
+        asked=$(gh api --paginate "$repo/issues/$PR/comments?per_page=100" --jq '.[]
+          | select(.user.login == env.GITHUB_REPOSITORY_OWNER and (.body | test("^/fix\\b"; "i"))) | .created_at')
+        since=$(printf '%s\n' "$labelled" "$asked" | sort | tail -n 1)
         export since NAME="Autofix #$issue"
         fixes=$(gh api "$repo/actions/workflows/flow-build.yml/runs?event=workflow_dispatch&per_page=100" \
           --jq '[.workflow_runs[] | select(.display_title == env.NAME and .created_at >= env.since)] | length')
-        [ "$fixes" = 0 ] || { echo "::notice::Already fixed once automatically: waiting for the owner."; exit 1; }
+        [ "$fixes" -lt 3 ] || wait_for_owner "The review still finds something to fix after $fixes fixes."
         gh api -X POST "$repo/actions/workflows/flow-build.yml/dispatches" -f ref="$MAIN" -f "inputs[issue]=$issue"
         echo "::notice::Sent back to be fixed."
         exit 1

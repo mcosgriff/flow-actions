@@ -9,9 +9,14 @@ applies to every project's next run.
 | `start` | Checks out the issue's branch, `issue-N`, or starts it |
 | `build` | Sonnet builds the issue, or fixes what the review and CI found, and there has to be a pull request at the end |
 | `review` | Opus reviews the pull request. The check is red on "Needs changes" |
+| `fix` | Your `/fix` comment on the pull request sends it back to `build` |
 
-With the `flow-autofix` label next to `flow`, the first "Needs changes" starts one fix by itself. Putting `flow` on again
-allows one more.
+With the `flow-autofix` label next to `flow`, "Needs changes" starts a fix by itself, up to 3 times. When no fix starts,
+the pull request gets a comment that it's waiting for you, and why.
+
+Commenting `/fix` on the pull request sends it back at any time, with or without `flow-autofix`. What you write after it
+is read too, such as `/fix and leave out the winterizer`. Any other comment starts nothing. `/fix`, or putting `flow` on
+again, starts the count of 3 over; the fix that `/fix` starts is the first of them.
 
 A pull request that `flow` built is reviewed after every push. One of mine is reviewed once, when it's opened or leaves
 draft, and only if its title starts with `feat`, `fix`, `refactor` or `perf`. For another review, turn it into a draft and
@@ -29,7 +34,7 @@ This repo is public because a public project can't use a private repo's actions.
 
 ## In a project
 
-It needs the Claude GitHub App, the `CLAUDE_CODE_OAUTH_TOKEN` secret and the two files below. The names of the files,
+It needs the Claude GitHub App, the `CLAUDE_CODE_OAUTH_TOKEN` secret and the three files below. The names of the files,
 the `Review the pull request` job and the `Autofix #N` runs have to stay as they are: the review and the
 [flow board](https://github.com/mcosgriff/claude-flow) look for them.
 
@@ -39,7 +44,7 @@ the `Review the pull request` job and the `Autofix #N` runs have to stay as they
 name: Flow build
 run-name: "${{ inputs.issue && format('Autofix #{0}', inputs.issue) || github.event.issue.title }}"
 
-# The flow label builds an issue. With flow-autofix too, the first review that needs changes starts this again.
+# The flow label builds an issue. A review that needs changes starts this again (with flow-autofix), and so does /fix.
 # What Claude is told and allowed is in mcosgriff/flow-actions; only what's particular to this project is here.
 
 on:
@@ -123,6 +128,34 @@ jobs:
       - uses: mcosgriff/flow-actions/review@main
         with:
           claude-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+```
+
+`.github/workflows/flow-fix.yml`, where only the runner differs. It's a file of its own so that a fix waits for a build
+of the same issue that's still running:
+
+```yaml
+name: Flow fix
+
+# The owner's comment /fix on a pull request that flow built sends it back. How is in mcosgriff/flow-actions.
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  actions: write # to start the fix
+  pull-requests: write # to react to the comment
+
+jobs:
+  fix:
+    name: Send it back
+    if: >-
+      github.event.issue.pull_request && startsWith(github.event.comment.body, '/fix') &&
+      github.event.comment.user.login == github.repository_owner
+    runs-on: [self-hosted, linux, pool]
+    timeout-minutes: 5
+    steps:
+      - uses: mcosgriff/flow-actions/fix@main
 ```
 
 A project that only allows pinned actions uses a commit's full SHA instead of `main`, and Dependabot proposes the updates.

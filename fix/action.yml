@@ -1,0 +1,20 @@
+name: Flow fix
+description: The owner's /fix comment sends the pull request that flow built back to be fixed.
+
+runs:
+  using: composite
+  steps:
+    - name: Send it back
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        PR: ${{ github.event.issue.number }}
+        COMMENT: ${{ github.event.comment.id }}
+        MAIN: ${{ github.event.repository.default_branch }}
+      run: |
+        repo=repos/$GITHUB_REPOSITORY
+        branch=$(gh api "$repo/pulls/$PR" \
+          --jq 'select(.state == "open" and .head.repo.full_name == env.GITHUB_REPOSITORY) | .head.ref')
+        [[ $branch =~ ^issue-[0-9]+$ ]] || { echo "::error::Not an open pull request that flow built."; exit 1; }
+        gh api -X POST "$repo/actions/workflows/flow-build.yml/dispatches" -f ref="$MAIN" -f "inputs[issue]=${branch#issue-}"
+        gh api -X POST "$repo/issues/comments/$COMMENT/reactions" -f content=eyes --silent # so the owner sees it was read
