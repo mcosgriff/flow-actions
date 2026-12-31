@@ -14,6 +14,11 @@ inputs:
     description: What's particular to this project, as a "- " list. What's installed, and the checks to run at the end
     required: true
 
+outputs:
+  pushed:
+    description: Whether the branch has a new commit. If not, no review starts by itself, and flow-actions/after goes on
+    value: ${{ steps.pushed.outputs.pushed }}
+
 runs:
   using: composite
   steps:
@@ -25,6 +30,10 @@ runs:
       env:
         HERE: ${{ github.action_path }}
       run: realpath "$HERE/../bin" >> "$GITHUB_PATH"
+
+    - name: Note the last commit
+      shell: bash
+      run: echo "BEFORE=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
     # Claude's own token may not reach the logs. In .git, so it can't be committed. Each step that failed, from its
     # command to its error: what comes after that, such as the containers' logs, can be longer than the failure itself.
@@ -110,6 +119,19 @@ runs:
           For this project:
 
           ${{ inputs.instructions }}
+
+    # Also when Claude broke off: what it pushed before that is reviewed like any other push.
+    - name: Was anything pushed?
+      id: pushed
+      if: always()
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        now=$(gh api "repos/$GITHUB_REPOSITORY/branches/$BRANCH" --jq .commit.sha) || now=$BEFORE
+        [ "$now" = "$BEFORE" ] && pushed=false || pushed=true
+        echo "pushed=$pushed" >> "$GITHUB_OUTPUT"
+        echo "Pushed: $pushed"
 
     # The action can end green without a pull request (a question on the issue, or no App on the repo).
     - name: There is a pull request

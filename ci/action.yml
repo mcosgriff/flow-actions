@@ -1,0 +1,15 @@
+name: After CI failed
+description: Sends a pull request back to be fixed when CI fails on a commit that the review is happy with.
+
+runs:
+  using: composite
+  steps:
+    - name: What now?
+      shell: bash
+      env:
+        HERE: ${{ github.action_path }}
+        GH_TOKEN: ${{ github.token }}
+        BRANCH: ${{ github.event.workflow_run.head_branch }}
+        SHA: ${{ github.event.workflow_run.head_sha }}
+        MAIN: ${{ github.event.repository.default_branch }}
+      run: '"$HERE/../bin/flow-next" ci'
