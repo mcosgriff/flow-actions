@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# `flow-describe <<'END'` makes what it's given the text of $BRANCH's open pull request. Claude has this instead of
+# `gh pr edit`, which can change any pull request, and its labels and base too.
+set -euo pipefail
+
+text=$(cat)
+[ $# = 0 ] && [ -n "$text" ] || { echo "Usage: flow-describe <<'END', with the whole new text" >&2; exit 2; }
+repo=repos/$GITHUB_REPOSITORY
+n=$(gh api "$repo/pulls?state=open&head=$GITHUB_REPOSITORY_OWNER:$BRANCH" --jq '.[0].number // ""')
+[ -n "$n" ] || { echo "No open pull request for $BRANCH." >&2; exit 1; }
+gh api -X PATCH "$repo/pulls/$n" -f "body=$text" --silent
+echo "Changed the text of #$n."

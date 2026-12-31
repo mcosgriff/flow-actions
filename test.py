@@ -146,6 +146,60 @@ assert code == 0 and out.count("== unit") == 1 and "FAIL test_x" in (repo / ".gi
 code, out, _sent = run("build", step, cwd=repo, env={"BRANCH": "issue-5"}, runs={"workflow_runs": []})
 assert code == 0 and "Nothing failed" in out and not (repo / ".git/ci-failures.txt").read_text()
 
+# of a failed step all that matters, and none of the noise after it; and of a run that's still going too
+def failures(log, **run_is):
+    jobs = {"jobs": [{"id": 3, "name": "unit", "conclusion": "failure"}, {"id": 4, "name": "web", "conclusion": None}]}
+    code, out, _sent = run("build", step, cwd=repo, env={"BRANCH": "issue-5"}, jobs=jobs,
+                           runs={"workflow_runs": [{"id": 1, "name": "CI", **run_is}]},
+                           logs="\n".join("2026-01-01T10:00:00.1234567Z " + x for x in log))
+    assert code == 0, out
+    return (repo / ".git/ci-failures.txt").read_text()
+
+
+noise = [f"db | error {i}" for i in range(900)]
+log = ["##[group]Run setup", "all well", "##[group]Run check", "expects 5:10 AM", "##[endgroup]", "\x1b[31mFAIL: early\x1b[0m",
+       *(f"line {i}" for i in range(500)), "false", "##[error]Process completed with exit code 1.",
+       "##[group]Run docker compose logs", *noise]
+for run_is in ({"conclusion": "failure", "status": "completed"}, {"conclusion": None, "status": "in_progress"},
+               {"conclusion": None, "status": "queued"}):
+    text = failures(log, **run_is)
+    assert text.startswith("== unit") and "== web" not in text
+    for line in ("##[group]Run check", "expects 5:10 AM", "FAIL: early", "line 499", "false", "##[error]Process"):
+        assert f"\n{line}" in text, (line, text)
+    assert "all well" not in text and "db | error" not in text and "line 200\n" not in text, text
+short = failures(["##[group]Run a", "why a", "##[error]a", "##[group]Run b", "fine", "##[group]Run c", "why c", "##[error]c"],
+                 conclusion="failure")
+assert "why a" in short and "why c" in short and "fine" not in short, short
+assert "db | error 899" in failures(noise, conclusion="failure")  # no error line, such as a lost runner: the end
+assert not failures(log, conclusion="success", status="completed")
+
+
+def describe(text, *args, pulls=({"number": 7},)):
+    """flow-describe's exit code and what it sent."""
+    d = Path(tempfile.mkdtemp())
+    (d / "pulls.json").write_text(json.dumps(pulls))
+    (d / "gh").write_text('''#!/usr/bin/env python3
+import os, subprocess, sys
+a, d = sys.argv, os.environ["D"]
+if "-X" in a:
+    sys.exit(open(d + "/sent", "a").write(" ".join(a[1:]) + "\\n") and 0)
+assert "head=me:issue-5" in a[2] and "state=open" in a[2], a
+sys.exit(subprocess.run(["jq", "-r", a[a.index("--jq") + 1], d + "/pulls.json"]).returncode)
+''')
+    (d / "gh").chmod(0o755)
+    done = subprocess.run([HERE / "bin/flow-describe", *args], cwd=d, input=text, text=True, capture_output=True, env={
+        **os.environ, "PATH": f"{d}:{os.environ['PATH']}", "D": str(d), "GITHUB_REPOSITORY": "me/app",
+        "GITHUB_REPOSITORY_OWNER": "me", "BRANCH": "issue-5"})
+    return done.returncode, (d / "sent").read_text() if (d / "sent").exists() else ""
+
+
+# flow-describe: only the text, and only of this branch's own pull request
+assert describe("New `text`\n\n$HOME\n") == (0, "api -X PATCH repos/me/app/pulls/7 -f body=New `text`\n\n$HOME --silent\n")
+assert describe("New", pulls=()) == (1, "")
+assert describe("") == describe("New", "8") == (2, "")
+build = next(s["with"]["claude_args"] for s in ACTIONS["build"]["runs"]["steps"] if "claude-code-action" in s.get("uses", ""))
+assert "Bash(flow-describe:*)" in build and "Bash(gh pr edit" not in build
+
 for found, code in (([{"url": "https://x/1"}], 0), ([], 1)):
     assert run("build", "There is a pull request", env={"BRANCH": "issue-5"}, pr_list=found)[0] == code
 
