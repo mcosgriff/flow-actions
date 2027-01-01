@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Installs the newest Claude Code and names it in the step's output `path`. Claude's action brings the version from the
+# day it was released, and to that one "sonnet" and "opus" are the models of that day. If the newest can't be installed,
+# `path` stays empty and the action uses its own.
+set -uo pipefail
+for try in 1 2 3; do
+  if curl -fsSL --max-time 30 https://claude.ai/install.sh -o "$RUNNER_TEMP/install-claude.sh" \
+    && timeout 120 bash "$RUNNER_TEMP/install-claude.sh" latest > "$RUNNER_TEMP/install-claude.log" 2>&1 \
+    && version=$("$HOME/.local/bin/claude" --version); then
+    echo "Claude Code $version"
+    echo "path=$HOME/.local/bin/claude" >> "$GITHUB_OUTPUT"
+    exit 0
+  fi
+  [ "$try" = 3 ] || sleep "${WAIT:-5}"
+done
+tail -n 20 "$RUNNER_TEMP/install-claude.log" 2> /dev/null
+echo "::warning::The newest Claude Code couldn't be installed, so this run uses the older one that Claude's action brings."

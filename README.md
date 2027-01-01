@@ -40,6 +40,9 @@ A fix gets each step that failed in CI, from its command to its error. It answer
 when the pull request conflicts with it, and corrects the pull request's text with `bin/flow-describe`. It never changes
 `.github/workflows`: that stays with me.
 
+Every run installs the newest Claude Code first, so "Sonnet" and "Opus" are the newest ones it knows. If that fails, the run
+says so in a warning and uses the version that the pinned `claude-code-action` brings, which may mean older models.
+
 This repo is public because a public project can't use a private repo's actions. It holds no secrets.
 
 ## In a project

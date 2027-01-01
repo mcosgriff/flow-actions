@@ -127,6 +127,28 @@ asked = run("review", "What Claude is asked", env={"PR": "7"})[1]
 assert "pull request #7 of me/app." in asked and "`flow-read N`" in asked and "\n--model opus\n" in asked, asked
 
 
+def newest(curl):
+    """Installs Claude Code with a stand-in for curl, which writes the installer to its last argument."""
+    home = Path(tempfile.mkdtemp())
+    (home / "curl").write_text("#!/usr/bin/env bash\n" + curl)
+    (home / "curl").chmod(0o755)
+    return home, *run("build", "Install the newest Claude Code", env={"HOME": str(home), "PATH": f"{home}:{os.environ['PATH']}"})[:2]
+
+
+INSTALLER = """cat > "${@: -1}" <<'END'
+[ "$1" = latest ] && mkdir -p "$HOME/.local/bin" && printf '#!/bin/sh\\necho 9.9.9' > "$HOME/.local/bin/claude" && chmod +x "$HOME/.local/bin/claude"
+END"""
+home, code, out = newest(INSTALLER)
+assert code == 0 and "Claude Code 9.9.9" in out and f"path={home}/.local/bin/claude\n" in out, out
+home, code, out = newest("exit 22")
+assert code == 0 and "::warning::" in out and "path=" not in out, out  # the action's own version then
+for name in ("build", "review"):
+    steps = ACTIONS[name]["runs"]["steps"]
+    claudes = [s for s in steps if s.get("uses", "").startswith("anthropics/claude-code-action@")]
+    assert claudes and all(s["with"]["path_to_claude_code_executable"] == "${{ steps.claude.outputs.path }}" for s in claudes), name
+    assert next(i for i, s in enumerate(steps) if s.get("id") == "claude") < steps.index(claudes[0]), name
+
+
 def reviewed(conclusion="success", status="completed", at="11:00"):
     return {"workflow_runs": [{"id": 55, "status": status, "conclusion": conclusion, "run_started_at": f"2026-01-01T{at}:00Z"},
                               {"id": 56, "status": "completed", "conclusion": "skipped", "run_started_at": "2026-01-01T23:00:00Z"}]}
