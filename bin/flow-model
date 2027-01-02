@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Prints Claude's --model and --effort, from MODEL and EFFORT, which a project may set. $1 is the model when MODEL is empty.
+# A value that can't be right is left out with a warning, so that a typo doesn't stop every run. It goes into Claude's
+# arguments, so nothing that could be another argument gets through.
+set -euo pipefail
+
+model=$1
+if [[ ${MODEL:-} =~ ^[a-zA-Z0-9][a-zA-Z0-9.-]*$ ]]; then
+  model=$MODEL
+elif [ -n "${MODEL:-}" ]; then
+  echo "::warning::The model set for this step isn't a model's name, so it uses $model." >&2
+fi
+case ${EFFORT:-} in
+  '') echo "--model $model" ;;
+  low | medium | high | xhigh | max) echo "--model $model --effort $EFFORT" ;;
+  *)
+    echo "::warning::The effort set for this step isn't low, medium, high, xhigh or max, so it uses Claude's own." >&2
+    echo "--model $model"
+    ;;
+esac

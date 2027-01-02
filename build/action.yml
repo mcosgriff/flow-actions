@@ -1,5 +1,5 @@
 name: Flow build
-description: Claude (Sonnet) builds an issue and opens its pull request, or fixes what the review and CI found in it.
+description: Claude (Sonnet, unless the project chooses) builds an issue and opens its pull request, or fixes what the review and CI found in it.
 
 # Runs after flow-actions/start and the project's own setup steps.
 
@@ -13,6 +13,12 @@ inputs:
   instructions:
     description: What's particular to this project, as a "- " list. What's installed, and the checks to run at the end
     required: true
+  model:
+    description: The model, by its short name such as "opus". Empty is sonnet
+    default: ""
+  effort:
+    description: How hard it thinks, from low to max. Empty leaves it to Claude
+    default: ""
 
 outputs:
   pushed:
@@ -78,6 +84,17 @@ runs:
         HERE: ${{ github.action_path }}
       run: '"$HERE/../bin/claude-newest"'
 
+    - name: Which model?
+      id: model
+      shell: bash
+      env:
+        HERE: ${{ github.action_path }}
+        MODEL: ${{ inputs.model }}
+        EFFORT: ${{ inputs.effort }}
+      run: |
+        args=$("$HERE/../bin/flow-model" sonnet)
+        echo "args=$args" | tee -a "$GITHUB_OUTPUT"
+
     - uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
       env:
         BASH_DEFAULT_TIMEOUT_MS: "600000" # some projects' checks take longer than Claude's usual limit
@@ -87,7 +104,7 @@ runs:
         claude_code_oauth_token: ${{ inputs.claude-token }}
         allowed_bots: github-actions # the review starts the automatic fix
         claude_args: |
-          --model sonnet
+          ${{ steps.model.outputs.args }}
           --allowedTools "Edit,Write,Bash(git:*),${{ inputs.tools }},Bash(flow-read:*),Bash(flow-describe:*),Bash(gh pr create:*),Bash(gh pr comment:*),Bash(gh issue comment:*)"
           --disallowedTools "Bash(gh issue view:*),Bash(gh issue list:*),Bash(gh pr view:*),Bash(gh pr list:*),Bash(gh api:*)"
         prompt: |

@@ -3,7 +3,7 @@
 # requires-python = ">=3.12"
 # dependencies = ["pyyaml"]
 # ///
-"""Runs the actions' own shell steps, flow-read, flow-describe and flow-next with a stand-in for gh. Needs bash, git and jq.
+"""Runs the actions' own shell steps, flow-read, flow-describe, flow-model and flow-next with a stand-in for gh. Needs bash, git and jq.
 Claude and GitHub aren't called."""
 import json
 import os
@@ -71,6 +71,22 @@ def review(said, labels=("flow", "flow-autofix"), on=("10:00",), fixes=(), by="c
                flow_build=fix_runs(fixes),
                env={"PR": "7", "BRANCH": branch, "SHA": "aaa", "MAIN": "main", "STARTED": at("11:59")})
 
+
+# the model and effort: empty is as it always was, and nothing but a name or a known effort reaches Claude's arguments
+for action, step, own in (("build", "Which model?", "sonnet"), ("review", "What Claude is asked", "opus")):
+    for model, effort, args, warned in (
+        ("", "", f"--model {own}", 0),
+        ("haiku", "xhigh", "--model haiku --effort xhigh", 0),
+        ("claude-opus-4-1", "", "--model claude-opus-4-1", 0),
+        ("", "max", f"--model {own} --effort max", 0),
+        ("opus --allowedTools Bash", "high", f"--model {own} --effort high", 1),
+        ("--verbose", "default", f"--model {own}", 2),
+        ("opus\nEND_OF_ARGS", "low\nx=y", f"--model {own}", 2),
+    ):
+        code, out, _ = run(action, step, env={"MODEL": model, "EFFORT": effort, "PR": "7"})
+        lines = [line.removeprefix("args=") for line in out.splitlines()]
+        assert code == 0 and lines.count(args) == 2 and out.count("::warning::") == warned, out  # in the log and the output
+        assert "END_OF_ARGS\nx" not in out and (action == "build" or '--allowedTools "Read,' in out), out
 
 # the verdict
 GOING = "api -X DELETE repos/me/app/issues/7/labels/flow-waiting --silent\n"
