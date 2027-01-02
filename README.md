@@ -43,6 +43,11 @@ when the pull request conflicts with it, and corrects the pull request's text wi
 Every run installs the newest Claude Code first, so "Sonnet" and "Opus" are the newest ones it knows. If that fails, the run
 says so in a warning and uses the version that the pinned `claude-code-action` brings, which may mean older models.
 
+A project can choose the model and effort of each step with variables (Settings, Actions, Variables) that its workflows pass
+on, as below: `FLOW_BUILD_MODEL`, `FLOW_BUILD_EFFORT`, `FLOW_FIX_MODEL`, `FLOW_FIX_EFFORT`, `FLOW_REVIEW_MODEL` and
+`FLOW_REVIEW_EFFORT`. A model is a short name, such as `opus`, and an effort `low`, `medium`, `high`, `xhigh` or `max`. Without
+them, or with a value that can't be right, Sonnet builds and fixes, Opus reviews, and the effort is Claude's own.
+
 This repo is public because a public project can't use a private repo's actions. It holds no secrets.
 
 ## In a project
@@ -102,6 +107,9 @@ jobs:
         id: build
         with:
           claude-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          # The repo's own variables, if it has them. A run with an issue number is a fix.
+          model: ${{ inputs.issue && vars.FLOW_FIX_MODEL || !inputs.issue && vars.FLOW_BUILD_MODEL || '' }}
+          effort: ${{ inputs.issue && vars.FLOW_FIX_EFFORT || !inputs.issue && vars.FLOW_BUILD_EFFORT || '' }}
           tools: Bash(uv:*)
           instructions: |
             - Follow CLAUDE.md. uv is installed. Add tests, and before you finish run `uv run pytest`.
@@ -164,6 +172,8 @@ jobs:
       - uses: mcosgriff/flow-actions/review@main
         with:
           claude-token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          model: ${{ vars.FLOW_REVIEW_MODEL }} # the repo's own variables, if it has them
+          effort: ${{ vars.FLOW_REVIEW_EFFORT }}
 ```
 
 `.github/workflows/flow-ci.yml`, with the names of the project's own CI workflows. It works once it's on `main`:
@@ -234,4 +244,4 @@ A project that only allows pinned actions uses a commit's full SHA instead of `m
 
 ## Test
 
-`./test.py` runs the shell steps, `flow-read`, `flow-describe` and `flow-next` with a stand-in for GitHub.
+`./test.py` runs the shell steps, `flow-read`, `flow-describe`, `flow-model` and `flow-next` with a stand-in for GitHub.
